@@ -25,6 +25,9 @@ CONFIGS = {
     "small_wide": (80, 4, 4, 64, 25000),  # тот же бюджет ~310K, шире и мельче
     "small_deep": (56, 7, 4, 64, 25000),  # тот же бюджет ~270K, уже и глубже
     "small_long": (64, 5, 4, 64, 60000),  # small, но дольше учим
+    "tiny_long": (32, 4, 2, 64, 40000),   # ~55K, для самых слабых чипов
+    "medium": (96, 6, 4, 96, 40000),      # ~700K, для RP2350
+    "xl": (384, 8, 8, 128, 40000),        # ~14M, для ПК
 }
 SOURCES = {"ru_chat": 0.40, "ru_pikabu": 0.45, "ru_wiki": 0.15}
 
@@ -133,7 +136,7 @@ def main(cfg_name, teacher_name=None):
         ck = torch.load(f"ckpt_{teacher_name}.pt", map_location=device)
         teacher = CharGPT(*ck["cfg"]).to(device).eval().requires_grad_(False)
         teacher.load_state_dict(ck["model"])
-    lr = 3e-3 if d <= 128 else 1e-3   # крупной модели нужен шаг поменьше
+    lr = 3e-3 if d <= 128 and not teacher_name else 1e-3   # крупной модели и дистилляции нужен шаг поменьше
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.03)
     it = batches(data, ctx, 512, device)
@@ -145,7 +148,8 @@ def main(cfg_name, teacher_name=None):
             loss = F.cross_entropy(logits, y.flatten())
             if teacher is not None:
                 with torch.no_grad():
-                    t_logp = F.log_softmax(teacher(x).flatten(0, 1).float(), -1)
+                    # без -inf: иначе 0 * inf в KL даёт NaN
+                    t_logp = F.log_softmax(teacher(x).flatten(0, 1).float(), -1).clamp_min(-30)
                 kd = F.kl_div(F.log_softmax(logits.float(), -1), t_logp, log_target=True, reduction="batchmean")
                 loss = 0.3 * loss + 0.7 * kd
         opt.zero_grad(set_to_none=True)
