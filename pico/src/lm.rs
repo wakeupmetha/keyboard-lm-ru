@@ -36,7 +36,7 @@ fn gelu(v: f32) -> f32 {
 }
 
 /// exp(x) для x ≤ 0 по таблице с шагом 1/256 на [-16, 0].
-fn exp_neg(x: f32) -> f32 {
+pub fn exp_neg(x: f32) -> f32 {
     let k = round_i32(x * 256.0) + 4096;
     if k < 0 {
         0.0

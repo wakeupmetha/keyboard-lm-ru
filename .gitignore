@@ -13,3 +13,4 @@ words.txt
 # журналы обучения и отладки (debug.log содержит набранный текст!)
 *.log
 pico/target/
+pico-check/target/

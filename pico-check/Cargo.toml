@@ -1,0 +1,12 @@
+# Проверка движка подсказок на ПК: тот же код lm.rs и engine.rs, что в прошивке.
+[package]
+name = "keyboard-lm-pico-check"
+version = "0.1.0"
+edition = "2021"
+build = "../pico/build.rs"
+
+[dependencies]
+libm = "0.2"
+
+[profile.release]
+opt-level = 3

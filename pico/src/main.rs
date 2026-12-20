@@ -1,6 +1,11 @@
-//! Замер small_long INT8 прямо на RP2040.
-//! При старте прогоняет модель и запоминает отчёт; по USB-порту отдаёт его в ответ на любой байт.
-//! Модель — в lm.rs (в RAM 264 КБ, модель 268 КБ, поэтому веса читаются прямо из flash).
+//! Подсказки small_long INT8 прямо на RP2040.
+//! Ядро 0 принимает клавиши и сразу отдаёт их дальше — печать никогда не ждёт модель.
+//! Ядро 1 гоняет движок (engine.rs): шаг модели на каждую букву, дописывание слова на паузе.
+//! Пока клавиатура не подключена через плату, «клавиши» приходят текстом по USB-порту:
+//!   буквы — набор, 0x08 — Backspace, 0x18 — сброс контекста, 0x05 — замеры, 0x02 — режим прошивки.
+//! Ответы построчно: «k X» — клавиша пропущена, «s мкс пересборок» — шаг модели готов,
+//! «h слово вероятность мс» — подсказка после паузы, «r мс» — контекст пересобран заранее на паузе.
+//! Модель — в lm.rs (в RAM 264 КБ, модель 268 КБ, поэтому веса подкачиваются с flash через DMA).
 
 #![no_std]
 #![no_main]
@@ -11,7 +16,9 @@ use rp2040_hal as hal;
 use usb_device::{class_prelude::*, prelude::*};
 use usbd_serial::SerialPort;
 
+mod engine;
 mod lm;
+use engine::*;
 use lm::*;
 
 #[link_section = ".boot2"]
@@ -134,16 +141,10 @@ pub const TEST_TEXT: &str = "привет, как дела? давно не ви
 напиши мне, когда будешь дома, я переживаю
 ";
 
-fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
-    let now = || timer.get_counter().ticks();
-    let (m, head) = match Model::load() {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = writeln!(out, "ошибка: {e}");
-            return;
-        }
-    };
-    let c = unsafe { &mut *core::ptr::addr_of_mut!(CACHE) };
+fn bench(out: &mut Buf, e: &mut Engine<Dma>, sys_hz: u32) {
+    let now = || unsafe { lm::CLOCK() };
+    let Ok((_, head)) = Model::load() else { return };
+    let Engine { m, w, c, .. } = e;
     let mut logits = [0f32; V];
     let _ = writeln!(out, "keyboard-lm на RP2040, {} МГц, модель {} КБ", sys_hz / 1_000_000, MODEL.len() / 1024);
 
@@ -163,17 +164,16 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
     for id in list(head, "ids") {
         m.step(&mut Direct, c, id.parse().unwrap(), &mut logits);
     }
-    let direct = now() - t0;
-    let mut w = Dma::new();
+    let direct = now().wrapping_sub(t0);
     unsafe { *core::ptr::addr_of_mut!(PROF) = [0; 3] };
     c.len = 0;
     let t0 = now();
     let mut n = 0;
     for id in list(head, "ids") {
-        m.step(&mut w, c, id.parse().unwrap(), &mut logits);
+        m.step(w, c, id.parse().unwrap(), &mut logits);
         n += 1;
     }
-    let dt = now() - t0;
+    let dt = now().wrapping_sub(t0);
     let err = list(head, "logits").zip(&logits).map(|(r, v)| libm::fabsf(r.parse::<f32>().unwrap() - v)).fold(0.0, f32::max);
     // На одном образце int8 чувствителен: крошечная разница меняет округление входа, и логиты сдвигаются на десятые.
     let _ = writeln!(out, "сверка с PyTorch на образце: расхождение логитов {err:.4}");
@@ -199,13 +199,13 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
     let (mut bits, mut chars) = (0f32, 0);
     for line in TEST_TEXT.lines() {
         c.len = 0;
-        m.step(&mut w, c, 0, &mut logits);
+        m.step(w, c, 0, &mut logits);
         for id in line.chars().filter_map(|ch| m.id(ch)).take(CTX - 1) {
             let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
             let sum: f32 = logits.iter().map(|v| libm::expf(v - mx)).sum();
             bits += libm::log2f(sum) - (logits[id] - mx) * core::f32::consts::LOG2_E;
             chars += 1;
-            m.step(&mut w, c, id, &mut logits);
+            m.step(w, c, id, &mut logits);
         }
     }
     let _ = writeln!(out, "бит на символ на тестовом тексте: {:.4} ({chars} символов)", bits / chars as f32);
@@ -213,20 +213,20 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
     // 2. Худший шаг: внимание по всему контексту.
     c.len = 0;
     for _ in 0..CTX - 1 {
-        m.step(&mut w, c, 1, &mut logits);
+        m.step(w, c, 1, &mut logits);
     }
     let t0 = now();
-    m.step(&mut w, c, 1, &mut logits);
-    let _ = writeln!(out, "шаг на последней позиции контекста ({CTX}): {:.2} мс", (now() - t0) as f32 / 1000.0);
+    m.step(w, c, 1, &mut logits);
+    let _ = writeln!(out, "шаг на последней позиции контекста ({CTX}): {:.2} мс", (now().wrapping_sub(t0)) as f32 / 1000.0);
 
     // 3. Подсказка: контекст реплики и жадное дописывание слова.
     for text in ["привет, как де", "спасибо больш", "договорились, завтра в", "что ты сегодня дел"] {
         c.len = 0;
         let t0 = now();
-        m.step(&mut w, c, 0, &mut logits);
+        m.step(w, c, 0, &mut logits);
         for ch in text.chars() {
             if let Some(id) = m.id(ch) {
-                m.step(&mut w, c, id, &mut logits);
+                m.step(w, c, id, &mut logits);
             }
         }
         let t1 = now();
@@ -239,7 +239,7 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
                 break;
             }
             wn += ch.encode_utf8(&mut word[wn..]).len();
-            m.step(&mut w, c, id, &mut logits);
+            m.step(w, c, id, &mut logits);
             if wn > 40 {
                 break;
             }
@@ -249,9 +249,164 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
         let _ = writeln!(
             out,
             "«{text}» → «{word}»: контекст {:.1} мс, дописать {:.1} мс",
-            (t1 - t0) as f32 / 1000.0,
-            (t2 - t1) as f32 / 1000.0
+            t1.wrapping_sub(t0) as f32 / 1000.0,
+            t2.wrapping_sub(t1) as f32 / 1000.0
         );
+    }
+}
+
+const BACKSPACE: u32 = 0x8000_0001;
+const RESET: u32 = 0x8000_0002;
+const BENCH: u32 = 0x8000_0003;
+/// Ядро 1 → ядро 0: отчёт замеров готов в REPORT; иначе — номер ячейки MSGS и длина строки.
+const MSG_REPORT: u32 = 0xFFFF_FFFF;
+/// Пауза в наборе, после которой дописываем слово.
+const PAUSE_US: u32 = 100_000;
+/// Пауза подольше: человек задумался, можно заранее пересобрать почти полный контекст.
+const TIDY_US: u32 = 300_000;
+
+static mut REPORT: Buf = Buf { b: [0; 4096], n: 0 };
+static mut MSGS: [[u8; 128]; 8] = [[0; 128]; 8];
+static CORE1_STACK: hal::multicore::Stack<4096> = hal::multicore::Stack::new();
+
+/// Строка ядру 0 через одну из 8 ячеек; ячеек столько же, сколько мест в FIFO, так что ядро 0 успевает её забрать.
+fn msg(fifo: &mut hal::sio::SioFifo, slot: &mut usize, args: core::fmt::Arguments) {
+    struct Cell<'a>(&'a mut [u8; 128], usize);
+    impl Write for Cell<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = (self.1 + s.len()).min(128);
+            self.0[self.1..end].copy_from_slice(&s.as_bytes()[..end - self.1]);
+            self.1 = end;
+            Ok(())
+        }
+    }
+    let mut cell = Cell(unsafe { &mut (*core::ptr::addr_of_mut!(MSGS))[*slot] }, 0);
+    let _ = cell.write_fmt(args);
+    let len = cell.1;
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    fifo.write_blocking(*slot as u32 | (len as u32) << 8);
+    *slot = (*slot + 1) % 8;
+}
+
+fn core1_main(sys_hz: u32) -> ! {
+    let pac = unsafe { hal::pac::Peripherals::steal() };
+    let mut sio = hal::Sio::new(pac.SIO);
+    let fifo = &mut sio.fifo;
+    let now = || unsafe { lm::CLOCK() };
+    let mut slot = 0;
+    let Ok((m, _)) = Model::load() else { loop {} };
+    let mut e = Engine::new(m, Dma::new());
+    let (mut last, mut hinted, mut tidied) = (now(), true, true);
+    loop {
+        if let Some(v) = fifo.read() {
+            let t0 = now();
+            match v {
+                BENCH => {
+                    let report = unsafe { &mut *core::ptr::addr_of_mut!(REPORT) };
+                    report.n = 0;
+                    bench(report, &mut e, sys_hz);
+                    let _ = writeln!(report, "конец отчёта");
+                    e.reset();
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    fifo.write_blocking(MSG_REPORT);
+                    continue;
+                }
+                BACKSPACE => e.feed(Ev::Backspace),
+                RESET => e.feed(Ev::Reset),
+                v => {
+                    if let Some(ch) = char::from_u32(v) {
+                        e.feed(Ev::Char(ch));
+                    }
+                }
+            }
+            msg(fifo, &mut slot, format_args!("s {} {}", now().wrapping_sub(t0), e.rebuilds));
+            (last, hinted, tidied) = (now(), false, false);
+            continue;
+        }
+        if !hinted && now().wrapping_sub(last) >= PAUSE_US {
+            hinted = true;
+            let t0 = now();
+            let mut w = ['\0'; RESERVE];
+            let r = e.complete(&mut w, &mut || fifo.is_read_ready());
+            if let Some((k, p)) = r {
+                let mut word = [0u8; 4 * RESERVE];
+                let mut n = 0;
+                for ch in &w[..k] {
+                    n += ch.encode_utf8(&mut word[n..]).len();
+                }
+                let word = core::str::from_utf8(&word[..n]).unwrap_or("?");
+                msg(fifo, &mut slot, format_args!("h {word} {p:.2} {}", now().wrapping_sub(t0) / 1000));
+            }
+        }
+        if hinted && !tidied && now().wrapping_sub(last) >= TIDY_US {
+            tidied = true;
+            let t0 = now();
+            if e.tidy() {
+                msg(fifo, &mut slot, format_args!("r {}", now().wrapping_sub(t0) / 1000));
+            }
+        }
+    }
+}
+
+/// Байты UTF-8 по одному → символы.
+struct Utf8 {
+    b: [u8; 4],
+    n: usize,
+}
+
+impl Utf8 {
+    fn feed(&mut self, x: u8) -> Option<char> {
+        if self.n == 0 && x < 0x80 {
+            return Some(x as char);
+        }
+        self.b[self.n] = x;
+        self.n += 1;
+        match core::str::from_utf8(&self.b[..self.n]) {
+            Ok(s) => {
+                self.n = 0;
+                s.chars().next()
+            }
+            Err(e) if e.error_len().is_none() && self.n < 4 => None,
+            Err(_) => {
+                self.n = 0;
+                None
+            }
+        }
+    }
+}
+
+/// Кольцо без кучи: очередь событий для ядра 1 и байты на отправку в USB.
+struct Ring<T: Copy, const N: usize> {
+    a: [T; N],
+    head: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> Ring<T, N> {
+    fn push(&mut self, v: T) {
+        if self.len < N {
+            self.a[(self.head + self.len) % N] = v;
+            self.len += 1;
+        }
+    }
+    fn pop(&mut self) -> Option<T> {
+        (self.len > 0).then(|| {
+            let v = self.a[self.head];
+            self.head = (self.head + 1) % N;
+            self.len -= 1;
+            v
+        })
+    }
+}
+
+impl<const N: usize> Ring<u8, N> {
+    fn text(&mut self, b: &[u8]) {
+        for &x in b {
+            if x == b'\n' {
+                self.push(b'\r');
+            }
+            self.push(x);
+        }
     }
 }
 
@@ -287,8 +442,15 @@ fn main() -> ! {
     unsafe { lm::CLOCK = || (*hal::pac::TIMER::ptr()).timerawl().read().bits() };
 
     use hal::Clock;
-    let mut report = Buf { b: [0; 4096], n: 0 };
-    bench(&mut report, &timer, clocks.system_clock.freq().to_Hz());
+    let sys_hz = clocks.system_clock.freq().to_Hz();
+    let _ = timer;
+    let mut sio = hal::Sio::new(pac.SIO);
+    {
+        let mut mc = hal::multicore::Multicore::new(&mut pac.PSM, &mut pac.PPB, &mut sio.fifo);
+        let cores = mc.cores();
+        cores[1].spawn(CORE1_STACK.take().unwrap(), move || core1_main(sys_hz)).ok().unwrap();
+    }
+    let fifo = &mut sio.fifo;
 
     let bus = UsbBusAllocator::new(hal::usb::UsbBus::new(
         pac.USBCTRL_REGS,
@@ -299,36 +461,67 @@ fn main() -> ! {
     ));
     let mut serial = SerialPort::new(&bus);
     let mut dev = UsbDeviceBuilder::new(&bus, UsbVidPid(0x2e8a, 0x000a))
-        .strings(&[StringDescriptors::default().manufacturer("keyboard-lm").product("keyboard-lm bench").serial_number("1")])
+        .strings(&[StringDescriptors::default().manufacturer("keyboard-lm").product("keyboard-lm").serial_number("1")])
         .unwrap()
         .device_class(usbd_serial::USB_CLASS_CDC)
         .build();
 
+    let mut events: Ring<u32, 256> = Ring { a: [0; 256], head: 0, len: 0 };
+    let mut out: Ring<u8, 8192> = Ring { a: [0; 8192], head: 0, len: 0 };
+    let mut utf = Utf8 { b: [0; 4], n: 0 };
     loop {
-        if !dev.poll(&mut [&mut serial]) {
-            continue;
-        }
+        dev.poll(&mut [&mut serial]);
+        // 1. Клавиши с ПК: сразу «пропускаем» (k X) и ставим в очередь ядру 1.
         let mut buf = [0u8; 64];
-        let n = match serial.read(&mut buf) {
-            Ok(n) if n > 0 => n,
-            _ => continue,
-        };
-        // «b» — перезагрузка в режим прошивки (диск RPI-RP2), чтобы перепрошивать без кнопки BOOTSEL.
-        if buf[..n].contains(&b'b') {
-            hal::rom_data::reset_to_usb_boot(0, 0);
-        }
-        // Любой байт с ПК — отдаём отчёт целиком, CRLF для терминалов.
-        for line in report.b[..report.n].split(|&b| b == b'\n') {
-            for part in [line, b"\r\n"] {
-                let mut off = 0;
-                while off < part.len() {
-                    match serial.write(&part[off..]) {
-                        Ok(k) => off += k,
-                        Err(UsbError::WouldBlock) => {}
-                        Err(_) => break,
+        if let Ok(n) = serial.read(&mut buf) {
+            for &b in &buf[..n] {
+                match b {
+                    0x02 => hal::rom_data::reset_to_usb_boot(0, 0),
+                    0x05 => events.push(BENCH),
+                    0x08 | 0x7f => {
+                        events.push(BACKSPACE);
+                        out.text(b"k BS\n");
                     }
-                    dev.poll(&mut [&mut serial]);
+                    0x18 => events.push(RESET),
+                    b'\r' => {}
+                    b => {
+                        if let Some(ch) = utf.feed(b) {
+                            events.push(ch as u32);
+                            let mut e = [0u8; 4];
+                            out.text(b"k ");
+                            out.text(if ch == '\n' { b"NL" } else { ch.encode_utf8(&mut e).as_bytes() });
+                            out.text(b"\n");
+                        }
+                    }
                 }
+            }
+        }
+        // 2. Очередь — ядру 1, сколько влезет в FIFO.
+        while events.len > 0 && fifo.is_write_ready() {
+            fifo.write(events.pop().unwrap());
+        }
+        // 3. Ответы ядра 1.
+        while let Some(v) = fifo.read() {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            if v == MSG_REPORT {
+                let r = unsafe { &*core::ptr::addr_of!(REPORT) };
+                out.text(&r.b[..r.n]);
+            } else {
+                let cell = unsafe { &(*core::ptr::addr_of!(MSGS))[(v & 0xff) as usize] };
+                out.text(&cell[..(v >> 8) as usize]);
+                out.text(b"\n");
+            }
+        }
+        // 4. В USB — сколько примет, не ждём.
+        while out.len > 0 {
+            let start = out.head;
+            let n = out.len.min(8192 - start);
+            match serial.write(&out.a[start..start + n]) {
+                Ok(k) if k > 0 => {
+                    out.head = (out.head + k) % 8192;
+                    out.len -= k;
+                }
+                _ => break,
             }
         }
     }
