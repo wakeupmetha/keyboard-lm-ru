@@ -1,0 +1,20 @@
+[package]
+name = "keyboard-lm-pico"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+rp2040-hal = { version = "0.11", features = ["rt", "critical-section-impl", "rom-func-cache"] }
+rp2040-boot2 = "0.3"
+usb-device = "0.3"
+usbd-serial = "0.2"
+panic-halt = "1"
+libm = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
