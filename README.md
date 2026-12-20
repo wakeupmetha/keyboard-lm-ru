@@ -55,9 +55,12 @@
 |---|---|---|---|---|---|---|
 | tiny_long | самые слабые чипы | 54K | 62 КБ | 2.464 / 2.664 | 2.8% | 39% |
 | **small_long** | RP2040 (Pico) | 257K | 268 КБ | 2.020 / 2.261 | 13.5% | 41% |
+| small_long_kd_large | опыт: дистилляция от large | 257K | 268 КБ | 2.071 / 2.302 | 12.2% | 40% |
 | medium | RP2350 | 683K | 697 КБ | 1.820 / 2.115 | 18.2% | 43% |
 | base | ПК | 1.2M | 4.7 МБ | 1.746 / 2.061 | — | — |
 | large | ПК | 6.4M | 24.8 МБ | 1.597 / 1.973 | — | — |
+
+Дистилляция не помогла: small_long, которая училась повторять ответы large, вышла чуть хуже обычной small_long того же размера. Для RP2040 остаётся small_long.
 
 **Скорость и ресурсы на ПК.** Загрузка процессора — доля одного ядра при печати 300 знаков в минуту.
 Программа разворачивает INT8 во float32, поэтому память одинакова у обеих версий.
@@ -66,6 +69,7 @@
 |---|---|---|---|---|
 | tiny_long INT8 | 0.64 / 2.47 | 0.013 | 0.2 МБ | 0.3% |
 | small_long INT8 | 1.52 / 2.46 | 0.037 | 1.0 МБ | 0.8% |
+| small_long_kd_large INT8 | 1.27 / 1.67 | 0.040 | 1.0 МБ | 0.6% |
 | medium INT8 | 3.34 / 4.74 | 0.073 | 2.7 МБ | 1.7% |
 | base | 4.57 / 6.41 | 0.101 | 4.8 МБ | 2.3% |
 | large | 19.8 / 27.6 | 0.431 | 25.4 МБ | 9.9% |
@@ -76,6 +80,7 @@
 |---|---|---|---|
 | tiny_long | 77.9% / 9.4% | 0 | 19.0% / 38.5% |
 | small_long | 78.0% / 9.4% | 0 | 23.6% / 39.0% |
+| small_long_kd_large | 77.9% / 9.4% | 0 | 23.5% / 38.8% |
 | medium | 78.0% / 9.4% | 0 | 25.6% / 38.8% |
 | base | 78.0% / 9.5% | 0 | 26.1% / 39.0% |
 | large | 78.0% / 9.5% | 0 | 26.7% / 39.1% |
@@ -94,6 +99,7 @@ uv pip install --python .venv/Scripts/python.exe torch --index-url https://downl
 uv pip install --python .venv/Scripts/python.exe datasets zstandard
 python prepare_data.py           # скачать и почистить корпус в data/
 python train.py small_long       # обучение (tiny_long | small_long | medium | base | large)
+python train.py small_long large # дистилляция: small учится у large
 python quantize.py small_long    # INT8 для чипа и проверка потерь
 python export.py base            # float32
 python evaluate.py small_long    # экономия нажатий и точность подсказок
