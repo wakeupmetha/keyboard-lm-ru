@@ -59,6 +59,9 @@
 | medium | RP2350 | 683K | 697 КБ | 1.820 / 2.115 | 18.2% | 43% |
 | base | ПК | 1.2M | 4.7 МБ | 1.746 / 2.061 | — | — |
 | large | ПК | 6.4M | 24.8 МБ | 1.597 / 1.973 | — | — |
+| **xl** | ПК | 14.2M | 14.1 МБ (INT8) | 1.501 / 1.903 | 24.6% | 38% |
+
+xl — лучшая модель: экономит четверть нажатий на чатах, INT8 ничего у неё не отнимает. Но она тяжёлая: 47 мс на нажатие и четверть ядра при быстрой печати. Для ПК бери её, если не жалко, иначе medium.
 
 Дистилляция не помогла: small_long, которая училась повторять ответы large, вышла чуть хуже обычной small_long того же размера. Для RP2040 остаётся small_long.
 
@@ -73,6 +76,7 @@
 | medium INT8 | 3.34 / 4.74 | 0.073 | 2.7 МБ | 1.7% |
 | base | 4.57 / 6.41 | 0.101 | 4.8 МБ | 2.3% |
 | large | 19.8 / 27.6 | 0.431 | 25.4 МБ | 9.9% |
+| xl INT8 | 47.2 / 72.9 | 0.892 | 57.0 МБ | 23.6% |
 
 **Синтетический тест правок**, 2724 слова.
 
@@ -84,6 +88,7 @@
 | medium | 78.0% / 9.4% | 0 | 25.6% / 38.8% |
 | base | 78.0% / 9.5% | 0 | 26.1% / 39.0% |
 | large | 78.0% / 9.5% | 0 | 26.7% / 39.1% |
+| xl | 78.0% / 9.5% | 0 | 27.3% / 38.9% |
 
 Опечатки исправляет словарь, поэтому у всех моделей результат почти одинаковый. От модели зависит дописывание: чем она больше, тем чаще угадывает.
 Слабое место — оборванные слова: в 37.6% случаев словарь принимает обрывок за опечатку и меняет его на другое слово.
@@ -98,7 +103,7 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/Scripts/python.exe torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python .venv/Scripts/python.exe datasets zstandard
 python prepare_data.py           # скачать и почистить корпус в data/
-python train.py small_long       # обучение (tiny_long | small_long | medium | base | large)
+python train.py small_long       # обучение (tiny_long | small_long | medium | base | large | xl)
 python train.py small_long large # дистилляция: small учится у large
 python quantize.py small_long    # INT8 для чипа и проверка потерь
 python export.py base            # float32
