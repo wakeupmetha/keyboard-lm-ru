@@ -33,7 +33,92 @@ impl Write for Buf {
     }
 }
 
-static mut RAM_FC: [u8; 4 * D * D] = [0; 4 * D * D];
+/// Подкачка матриц с flash в RAM через DMA (потоковое чтение XIP), пока ядро считает предыдущую:
+/// из RAM умножение идёт заметно быстрее, а вся модель в RAM не влезает (264 КБ, из них 164 КБ — кеш контекста).
+struct Dma {
+    has: [usize; 2],     // адрес во flash матрицы, которая лежит (или едет) в буфере; 0 — пусто
+    busy: Option<usize>, // буфер, в который сейчас идёт DMA
+}
+
+/// Самая большая матрица — fc: 256 строк × (64 байта + масштаб 4 байта); +2 слова на выравнивание.
+const BUF_WORDS: usize = 4 * D * (D + 4) / 4 + 2;
+static mut BUF: [[u32; BUF_WORDS]; 2] = [[0; BUF_WORDS]; 2];
+
+// Регистры из даташита RP2040: канал DMA 0, управление XIP, порт потокового чтения XIP для DMA.
+const DMA0: usize = 0x5000_0000;
+const XIP_CTRL: usize = 0x1400_0000;
+const XIP_AUX: u32 = 0x5040_0000;
+const DREQ_XIP_STREAM: u32 = 37;
+
+fn reg(a: usize) -> *mut u32 {
+    a as *mut u32
+}
+
+impl Dma {
+    fn new() -> Dma {
+        unsafe {
+            // DMA из сброса: RESETS, бит 2, через псевдоним «сбросить биты» (+0x3000)
+            reg(0x4000_c000 + 0x3000).write_volatile(1 << 2);
+            while reg(0x4000_c008).read_volatile() & (1 << 2) == 0 {}
+        }
+        Dma { has: [0; 2], busy: None }
+    }
+
+    fn wait(&mut self) {
+        if self.busy.take().is_some() {
+            unsafe { while reg(DMA0 + 0x0c).read_volatile() & (1 << 24) != 0 {} }
+        }
+    }
+
+    /// Начать подкачку m в буфер b. Поток XIP читает только словами, поэтому начало выравниваем вниз.
+    fn start(&mut self, m: &Mat, b: usize) {
+        self.wait();
+        let a = m.qs.as_ptr() as usize;
+        let from = a & !3;
+        let words = (a + m.qs.len() - from).div_ceil(4);
+        unsafe {
+            while reg(XIP_CTRL + 0x08).read_volatile() & 2 == 0 {
+                reg(XIP_CTRL + 0x1c).read_volatile(); // остатки прошлого потока
+            }
+            reg(XIP_CTRL + 0x14).write_volatile(from as u32);
+            reg(XIP_CTRL + 0x18).write_volatile(words as u32);
+            reg(DMA0).write_volatile(XIP_AUX);
+            reg(DMA0 + 0x04).write_volatile(core::ptr::addr_of_mut!(BUF[b]) as u32);
+            reg(DMA0 + 0x08).write_volatile(words as u32);
+            // EN, слова по 32 бита, адрес записи растёт, без цепочки (CHAIN_TO = 0, сам канал), темп задаёт XIP
+            reg(DMA0 + 0x0c).write_volatile(1 | (2 << 2) | (1 << 5) | (DREQ_XIP_STREAM << 15));
+        }
+        self.has[b] = a;
+        self.busy = Some(b);
+    }
+}
+
+impl Weights for Dma {
+    fn get<'a>(&'a mut self, m: &Mat, next: &Mat) -> &'a [u8] {
+        let (a, na) = (m.qs.as_ptr() as usize, next.qs.as_ptr() as usize);
+        let b = match self.has.iter().position(|&h| h == a) {
+            Some(b) => b,
+            None => {
+                // промах (первый вызов или порядок сбился): грузим сейчас, не затирая уже едущую следующую
+                let b = if self.has[0] == na { 1 } else { 0 };
+                self.start(m, b);
+                b
+            }
+        };
+        if self.busy == Some(b) {
+            self.wait();
+        }
+        if self.has[1 - b] != na {
+            self.start(next, 1 - b);
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(BUF[b]) as *const u8, BUF_WORDS * 4) };
+        let off = a & 3;
+        &bytes[off..off + m.qs.len()]
+    }
+}
+
+/// Умножений на одну букву: qkv + proj + fc + fc2 в каждом слое и выходной слой.
+const MACS: usize = L * (3 * D * D + D * D + 8 * D * D) + V * D;
 
 /// Частота ядра. 200 МГц RP2040 держит официально, flash при этом идёт на 100 МГц.
 const SYS_MHZ: u32 = 200;
@@ -72,20 +157,32 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
         libm::erff(bb(-0.7))
     );
 
-    // 1. Совпадение с PyTorch на образце из файла модели.
+    // 1. Совпадение с PyTorch на образце из файла модели; сначала веса прямо из flash, потом через DMA.
+    c.len = 0;
+    let t0 = now();
+    for id in list(head, "ids") {
+        m.step(&mut Direct, c, id.parse().unwrap(), &mut logits);
+    }
+    let direct = now() - t0;
+    let mut w = Dma::new();
     unsafe { *core::ptr::addr_of_mut!(PROF) = [0; 3] };
     c.len = 0;
     let t0 = now();
     let mut n = 0;
     for id in list(head, "ids") {
-        m.step(c, id.parse().unwrap(), &mut logits);
+        m.step(&mut w, c, id.parse().unwrap(), &mut logits);
         n += 1;
     }
     let dt = now() - t0;
     let err = list(head, "logits").zip(&logits).map(|(r, v)| libm::fabsf(r.parse::<f32>().unwrap() - v)).fold(0.0, f32::max);
     // На одном образце int8 чувствителен: крошечная разница меняет округление входа, и логиты сдвигаются на десятые.
     let _ = writeln!(out, "сверка с PyTorch на образце: расхождение логитов {err:.4}");
-    let _ = writeln!(out, "шаг (одна буква), в среднем на {n} буквах: {:.2} мс", dt as f32 / n as f32 / 1000.0);
+    let _ = writeln!(
+        out,
+        "шаг (одна буква), в среднем на {n} буквах: {:.2} мс (без DMA {:.2} мс)",
+        dt as f32 / n as f32 / 1000.0,
+        direct as f32 / n as f32 / 1000.0
+    );
     let p = unsafe { *core::ptr::addr_of!(PROF) };
     let ms = |us: u32| us as f32 / n as f32 / 1000.0;
     let _ = writeln!(
@@ -96,60 +193,40 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
         ms(p[2]),
         ms((dt as u32).saturating_sub(p[0] + p[1] + p[2]))
     );
+    let _ = writeln!(out, "  матрицы: {:.1} тактов на умножение", p[0] as f32 * (sys_hz / 1_000_000) as f32 / (n * MACS) as f32);
 
     // 1б. Качество на тексте: бит на символ, то же считает ПК на том же коде (lm.rs).
     let (mut bits, mut chars) = (0f32, 0);
     for line in TEST_TEXT.lines() {
         c.len = 0;
-        m.step(c, 0, &mut logits);
+        m.step(&mut w, c, 0, &mut logits);
         for id in line.chars().filter_map(|ch| m.id(ch)).take(CTX - 1) {
             let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
             let sum: f32 = logits.iter().map(|v| libm::expf(v - mx)).sum();
             bits += libm::log2f(sum) - (logits[id] - mx) * core::f32::consts::LOG2_E;
             chars += 1;
-            m.step(c, id, &mut logits);
+            m.step(&mut w, c, id, &mut logits);
         }
     }
     let _ = writeln!(out, "бит на символ на тестовом тексте: {:.4} ({chars} символов)", bits / chars as f32);
 
-    // 1в. Во что упираются матрицы: fc всех слоёв из flash против копии в RAM, по одному проходу.
-    let fc_ram = Mat { q: unsafe { (*core::ptr::addr_of_mut!(RAM_FC)).copy_from_slice(m.layers[0].fc.q); &*core::ptr::addr_of!(RAM_FC) }, s: m.layers[0].fc.s, cols: D };
-    let (x8, mut o) = ([1i8; D], [0f32; 4 * D]);
-    let t0 = now();
-    for l in &m.layers {
-        l.fc.matvec(&x8, 0.01, &mut o);
-    }
-    let flash = now() - t0;
-    let t0 = now();
-    for _ in 0..L {
-        fc_ram.matvec(&x8, 0.01, &mut o);
-    }
-    let ram = now() - t0;
-    let macs = (L * 4 * D * D) as f32;
-    let _ = writeln!(
-        out,
-        "матрица из flash: {:.1} тактов на умножение, из RAM: {:.1}",
-        flash as f32 * (sys_hz / 1_000_000) as f32 / macs,
-        ram as f32 * (sys_hz / 1_000_000) as f32 / macs
-    );
-
     // 2. Худший шаг: внимание по всему контексту.
     c.len = 0;
     for _ in 0..CTX - 1 {
-        m.step(c, 1, &mut logits);
+        m.step(&mut w, c, 1, &mut logits);
     }
     let t0 = now();
-    m.step(c, 1, &mut logits);
+    m.step(&mut w, c, 1, &mut logits);
     let _ = writeln!(out, "шаг на последней позиции контекста ({CTX}): {:.2} мс", (now() - t0) as f32 / 1000.0);
 
     // 3. Подсказка: контекст реплики и жадное дописывание слова.
     for text in ["привет, как де", "спасибо больш", "договорились, завтра в", "что ты сегодня дел"] {
         c.len = 0;
         let t0 = now();
-        m.step(c, 0, &mut logits);
+        m.step(&mut w, c, 0, &mut logits);
         for ch in text.chars() {
             if let Some(id) = m.id(ch) {
-                m.step(c, id, &mut logits);
+                m.step(&mut w, c, id, &mut logits);
             }
         }
         let t1 = now();
@@ -162,7 +239,7 @@ fn bench(out: &mut Buf, timer: &hal::Timer, sys_hz: u32) {
                 break;
             }
             wn += ch.encode_utf8(&mut word[wn..]).len();
-            m.step(c, id, &mut logits);
+            m.step(&mut w, c, id, &mut logits);
             if wn > 40 {
                 break;
             }
