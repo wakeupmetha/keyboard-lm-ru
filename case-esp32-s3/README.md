@@ -42,3 +42,7 @@
 PETG, 3 стенки, заполнение 20%, без поддержек. Корпус печатается лицом вниз, крышка спинкой вниз. Прочность защёлок и нагрев на готовой детали не проверялись.
 
 Размеры взяты отсюда: [YD-ESP32-S3](https://github.com/vcc-gnd/YD-ESP32-S3), [её габариты](https://www.espboards.dev/esp32/yd-esp32-s3/), [экран 1,9″](https://done.land/components/humaninterface/display/tft/st7789/1.9inch320x240/).
+
+## Лицензия
+
+Файлы этой папки можно копировать, менять и распространять, в том числе за деньги, по лицензии [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ru). Укажи автора — [wakeupmetha](https://github.com/wakeupmetha/keyboard-lm-ru), дай ссылку на лицензию и отметь, что изменено. На остальной репозиторий она не распространяется.
